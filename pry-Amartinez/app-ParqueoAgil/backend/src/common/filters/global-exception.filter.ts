@@ -21,10 +21,12 @@ export class GlobalExceptionFilter implements ExceptionFilter {
 
     let status = HttpStatus.INTERNAL_SERVER_ERROR;
     let message: string | string[] = 'Error interno del servidor';
+    let retryAfterSeconds: number | undefined;
 
     if (exception instanceof ApplicationException) {
       status = exception.statusCode;
       message = exception.message;
+      retryAfterSeconds = exception.retryAfterSeconds;
     } else if (exception instanceof UniqueConstraintError) {
       // Dos peticiones iguales a la vez (doble clic): la base de datos frena la segunda.
       status = HttpStatus.CONFLICT;
@@ -50,9 +52,11 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     const msg = Array.isArray(message) ? message.join('; ') : message;
     this.logger.error(`${req.method} ${req.url} → ${status}: ${msg}`);
 
+    if (retryAfterSeconds !== undefined) res.setHeader('Retry-After', retryAfterSeconds);
     res.status(status).json({
       statusCode: status,
       message: msg,
+      retryAfterSeconds,
       timestamp: new Date().toISOString(),
       path: req.url,
     });

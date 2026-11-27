@@ -1,14 +1,60 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:parqueoagil/main.dart';
 import 'package:parqueoagil/models/tariff.dart';
 import 'package:parqueoagil/models/ticket_notice.dart';
+import 'package:parqueoagil/screens/welcome_screen.dart';
 import 'package:parqueoagil/services/api/session_store.dart';
 import 'package:parqueoagil/services/payment_gateway.dart';
 import 'support/fake_gate_backend.dart';
 import 'support/sample_data.dart';
 
 void main() {
+  testWidgets('El bloqueo informado por la API muestra la espera y desactiva Entrar', (tester) async {
+    var requests = 0;
+    final client = MockClient((request) async {
+      expect(request.url.path, '/api/sesion/login');
+      requests++;
+      return http.Response(jsonEncode({'message': 'Demasiados intentos', 'retryAfterSeconds': 600}), 429);
+    });
+    addTearDown(client.close);
+
+    await tester.pumpWidget(MaterialApp(
+      home: WelcomeScreen(
+        store: MemorySessionStore(),
+        initialServerUrl: defaultServerUrl,
+        httpClient: client,
+        onAuthenticated: (_) async => fail('Una respuesta 429 no inicia sesión'),
+      ),
+    ));
+    await tester.enterText(find.byType(TextFormField).at(0), 'lector');
+    await tester.enterText(find.byType(TextFormField).at(1), 'Incorrecta1');
+    final enter = find.widgetWithText(FilledButton, 'Entrar');
+    await tester.ensureVisible(enter);
+    await tester.tap(enter);
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('10:00'), findsOneWidget);
+    expect(tester.widget<FilledButton>(enter).onPressed, isNull);
+    expect(requests, 1);
+
+    await tester.enterText(find.byType(TextFormField).at(0), 'otro');
+    await tester.pump();
+    expect(tester.widget<FilledButton>(enter).onPressed, isNotNull);
+    await tester.enterText(find.byType(TextFormField).at(0), 'LECTOR');
+    await tester.pump();
+    expect(tester.widget<FilledButton>(enter).onPressed, isNull);
+
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.textContaining('9:59'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 599));
+    expect(tester.widget<FilledButton>(enter).onPressed, isNotNull);
+  });
+
   testWidgets('El conductor solo ve sus pantallas: QR, mapa, zonas, pago y perfil', (tester) async {
     final service = SampleData.createService(gateway: PaymentGatewaySimulator(latency: Duration.zero));
     await tester.pumpWidget(ParqueoAgilApp(service: service, enableCamera: false));

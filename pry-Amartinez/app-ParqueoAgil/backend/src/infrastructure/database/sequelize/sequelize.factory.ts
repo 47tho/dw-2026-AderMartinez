@@ -20,6 +20,7 @@ import { ResourceModel } from '../../../features/auth/resources/infrastructure/p
 import { RoleUserModel } from '../../../features/auth/role-users/infrastructure/persistence/models/role-user.model.js';
 import { ResourceRoleModel } from '../../../features/auth/resource-roles/infrastructure/persistence/models/resource-role.model.js';
 import { RefreshTokenModel } from '../../../features/auth/refresh-tokens/infrastructure/persistence/models/refresh-token.model.js';
+import { LoginAttemptModel } from '../../../features/auth/session/infrastructure/login-attempt.model.js';
 
 export const ALL_MODELS: any[] = [
   // Business
@@ -36,6 +37,7 @@ export const ALL_MODELS: any[] = [
   RoleUserModel,
   ResourceRoleModel,
   RefreshTokenModel,
+  LoginAttemptModel,
   // Conductores (dependen de users y clients)
   DriverModel,
 ];

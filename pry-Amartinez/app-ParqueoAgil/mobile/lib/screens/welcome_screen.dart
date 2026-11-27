@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import '../models/user_account.dart';
@@ -47,9 +49,43 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
   bool _showPassword = false;
   bool _showServer = false;
   late String? _error = widget.notice;
+  Timer? _retryTimer;
+  String? _lockedIdentifier;
+  String? _lockedServer;
+  int _retrySeconds = 0;
+
+  bool get _loginLocked =>
+      !_register &&
+      _retrySeconds > 0 &&
+      _identifier.text.trim().toLowerCase() == _lockedIdentifier &&
+      _server.text.trim() == _lockedServer;
+
+  String get _retryTime {
+    final minutes = _retrySeconds ~/ 60;
+    final seconds = (_retrySeconds % 60).toString().padLeft(2, '0');
+    return '$minutes:$seconds';
+  }
+
+  void _showLoginLock(String identifier, String url, int seconds) {
+    _retryTimer?.cancel();
+    setState(() {
+      _lockedIdentifier = identifier.toLowerCase();
+      _lockedServer = url;
+      _retrySeconds = seconds;
+    });
+    _retryTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (timer.tick >= seconds) {
+        timer.cancel();
+        setState(() => _retrySeconds = 0);
+      } else {
+        setState(() => _retrySeconds = seconds - timer.tick);
+      }
+    });
+  }
 
   @override
   void dispose() {
+    _retryTimer?.cancel();
     for (final c in [_server, _identifier, _password, _name, _phone, _docNumber]) {
       c.dispose();
     }
@@ -57,12 +93,13 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
   }
 
   Future<void> _submit() async {
-    if (!_form.currentState!.validate()) return;
+    if (_busy || _loginLocked || !_form.currentState!.validate()) return;
     setState(() {
       _busy = true;
       _error = null;
     });
     final url = _server.text.trim();
+    final identifier = _identifier.text.trim();
     final api = ApiClient(baseUrl: url, store: widget.store, httpClient: widget.httpClient);
     try {
       await widget.store.writeServerUrl(url);
@@ -76,12 +113,17 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
           docNumber: _docNumber.text.trim(),
         );
       } else {
-        await api.login(_identifier.text.trim(), _password.text);
+        await api.login(identifier, _password.text);
       }
       await widget.onAuthenticated(api);
     } on ApiException catch (e) {
-      if (mounted)
+      if (!mounted) return;
+      final retryAfter = e.retryAfterSeconds;
+      if (!_register && e.status == 429 && retryAfter != null) {
+        _showLoginLock(identifier, url, retryAfter);
+      } else {
         setState(() => _error = e.status == 401 && !_register ? 'Correo o contrasena incorrectos.' : e.message);
+      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -89,6 +131,8 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final loginLocked = _loginLocked;
+    final error = loginLocked ? 'Demasiados intentos fallidos. Intenta de nuevo en $_retryTime.' : _error;
     return Scaffold(
       body: SafeArea(
         child: Center(
@@ -122,6 +166,9 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                     TextFormField(
                       controller: _identifier,
                       enabled: !_busy,
+                      onChanged: (_) {
+                        if (_retrySeconds > 0) setState(() {});
+                      },
                       keyboardType: TextInputType.emailAddress,
                       autofillHints: const [AutofillHints.email],
                       decoration: InputDecoration(labelText: _register ? 'Correo' : 'Correo o usuario'),
@@ -145,7 +192,7 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                       ),
                       validator: (v) => (v == null || v.length < 8) ? 'Minimo 8 caracteres' : null,
                     ),
-                    if (_error != null) ...[
+                    if (error != null) ...[
                       const SizedBox(height: 16),
                       Container(
                         padding: const EdgeInsets.all(12),
@@ -154,12 +201,12 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                           borderRadius: BorderRadius.circular(10),
                           border: Border.all(color: Colors.redAccent.withValues(alpha: 0.5)),
                         ),
-                        child: Text(_error!, style: const TextStyle(color: Colors.redAccent)),
+                        child: Text(error, style: const TextStyle(color: Colors.redAccent)),
                       ),
                     ],
                     const SizedBox(height: 20),
                     FilledButton(
-                      onPressed: _busy ? null : _submit,
+                      onPressed: _busy || loginLocked ? null : _submit,
                       style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 14)),
                       child: _busy
                           ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2.5))
@@ -175,6 +222,9 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                       TextFormField(
                         controller: _server,
                         enabled: !_busy,
+                        onChanged: (_) {
+                          if (_retrySeconds > 0) setState(() {});
+                        },
                         keyboardType: TextInputType.url,
                         decoration: const InputDecoration(
                           labelText: 'Direccion de la API',

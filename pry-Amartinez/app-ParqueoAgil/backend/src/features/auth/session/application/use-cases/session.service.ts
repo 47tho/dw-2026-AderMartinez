@@ -1,6 +1,10 @@
 import { Inject, Injectable } from '@nestjs/common';
+import { createHash } from 'node:crypto';
+import { Op } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { ApplicationException } from '../../../../../common/exceptions/application.exception.js';
 import { EntityNotFoundException } from '../../../../../common/exceptions/entity-not-found.exception.js';
+import { SEQUELIZE } from '../../../../../infrastructure/database/sequelize/sequelize.module.js';
 import { comparePassword } from '../../../../../shared/auth/password.js';
 import { signAccessToken } from '../../../../../shared/auth/jwt.js';
 import { USER_REPOSITORY } from '../../../users/domain/interfaces/user.repository.js';
@@ -9,6 +13,7 @@ import { RESOURCE_ROLE_REPOSITORY } from '../../../resource-roles/domain/interfa
 import type { IResourceRoleRepository } from '../../../resource-roles/domain/interfaces/resource-role.repository.js';
 import { RefreshTokensService } from '../../../refresh-tokens/application/use-cases/refresh-tokens.service.js';
 import { UserModel } from '../../../users/infrastructure/persistence/models/user.model.js';
+import { LoginAttemptModel } from '../../infrastructure/login-attempt.model.js';
 import {
   LoginDto,
   LogoutSessionDto,
@@ -16,6 +21,10 @@ import {
   RefreshSessionDto,
   SessionTokensDto,
 } from '../dto/index.js';
+
+const MAX_LOGIN_FAILURES = 5;
+const LOGIN_LOCK_MS = 10 * 60 * 1000;
+const UNKNOWN_LOGIN_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Capa Service del feature Session — el ciclo de vida de la sesión.
@@ -35,12 +44,15 @@ import {
  */
 @Injectable()
 export class SessionService {
+  private nextLoginCleanupAt = 0;
+
   constructor(
     @Inject(USER_REPOSITORY)
     private readonly usersRepository: IUserRepository,
     @Inject(RESOURCE_ROLE_REPOSITORY)
     private readonly resourceRolesRepository: IResourceRoleRepository,
     private readonly refreshTokensService: RefreshTokensService,
+    @Inject(SEQUELIZE) private readonly sequelize: Sequelize,
   ) {}
 
   // ================== LOGIN (OPEN) ==================
@@ -57,17 +69,56 @@ export class SessionService {
     }
 
     const user = await this.usersRepository.findByIdentifierWithPassword(body.identifier);
-    if (!user || user.status !== 'active') {
-      throw new ApplicationException(401, 'Credenciales inválidas');
+    const attempts = this.sequelize.getRepository(LoginAttemptModel);
+    const key = user
+      ? `user:${user.id}`
+      : `unknown:${createHash('sha256').update(body.identifier.trim().toLowerCase()).digest('hex')}`;
+
+    // Los identificadores inexistentes también acumulan fallos para conservar
+    // la misma respuesta. Sus registros caducados se eliminan periódicamente.
+    const now = Date.now();
+    if (now >= this.nextLoginCleanupAt) {
+      this.nextLoginCleanupAt = now + LOGIN_LOCK_MS;
+      await attempts.destroy({
+        where: {
+          key: { [Op.like]: 'unknown:%' },
+          updatedAt: { [Op.lt]: new Date(now - UNKNOWN_LOGIN_RETENTION_MS) },
+        },
+      });
     }
 
-    const matches = await comparePassword(body.password, user.password);
-    if (!matches) {
-      throw new ApplicationException(401, 'Credenciales inválidas');
-    }
+    const checkCredentials = () => this.sequelize.transaction(async (transaction) => {
+      const attempt = await attempts.findByPk(key, { transaction, lock: transaction.LOCK.UPDATE });
+      if (!attempt) return null;
 
-    const session = await this.refreshTokensService.issue(user.id, deviceInfo);
-    return this.buildTokens(user, session.rawToken, session.expiresAt);
+      const now = Date.now();
+      const lockedUntil = attempt.lockedUntil;
+      if (lockedUntil && lockedUntil.getTime() > now) return lockedUntil;
+
+      if (user?.status === 'active' && await comparePassword(body.password, user.password)) {
+        if (attempt.failures > 0) await attempt.update({ failures: 0, lockedUntil: null }, { transaction });
+        return user;
+      }
+
+      const failures = (lockedUntil ? 0 : attempt.failures) + 1;
+      const nextLock = failures === MAX_LOGIN_FAILURES ? new Date(Date.now() + LOGIN_LOCK_MS) : null;
+      await attempt.update({ failures, lockedUntil: nextLock }, { transaction });
+      return nextLock ?? false;
+    });
+
+    let outcome = await checkCredentials();
+    while (outcome === null) {
+      await attempts.findOrCreate({ where: { key } });
+      outcome = await checkCredentials();
+    }
+    if (outcome instanceof Date) {
+      const seconds = Math.max(1, Math.ceil((outcome.getTime() - Date.now()) / 1000));
+      throw new ApplicationException(429, 'Demasiados intentos fallidos. Espera antes de volver a iniciar sesión.', seconds);
+    }
+    if (outcome === false) throw new ApplicationException(401, 'Credenciales inválidas');
+
+    const session = await this.refreshTokensService.issue(outcome.id, deviceInfo);
+    return this.buildTokens(outcome, session.rawToken, session.expiresAt);
   }
 
   // ================== REFRESH (OPEN con credencial de sesión) ==================

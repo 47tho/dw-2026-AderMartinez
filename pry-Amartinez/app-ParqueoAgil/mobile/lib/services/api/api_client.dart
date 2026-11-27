@@ -7,8 +7,9 @@ import 'session_store.dart';
 class ApiException implements Exception {
   final int status;
   final String message;
+  final int? retryAfterSeconds;
 
-  const ApiException(this.status, this.message);
+  const ApiException(this.status, this.message, {this.retryAfterSeconds});
 
   bool get isNetwork => status == 0;
 
@@ -143,7 +144,9 @@ class ApiClient {
       return decoded is Map<String, dynamic> && decoded.containsKey('data') ? decoded['data'] : decoded;
     }
     final message = decoded is Map<String, dynamic> ? decoded['message']?.toString() : null;
-    throw ApiException(response.statusCode, message ?? 'Error ${response.statusCode}');
+    final retryAfter = decoded is Map<String, dynamic> ? decoded['retryAfterSeconds'] : null;
+    throw ApiException(response.statusCode, message ?? 'Error ${response.statusCode}',
+        retryAfterSeconds: retryAfter is int && retryAfter > 0 ? retryAfter : null);
   }
 
   /// El backend responde JSON en UTF-8 (tildes y la Ñ de los mensajes).
